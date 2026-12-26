@@ -1,0 +1,78 @@
+name: Convert RVC voice to ONNX
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [ .github/workflows/voice.yml ]
+
+env:
+  MODEL_URL: https://huggingface.co/vstalingrady/rvc-narrator/resolve/main/narrator_200e_26200s.pth
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install libraries
+        run: |
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" onnx==1.17.0 onnxruntime==1.20.1
+      - name: Download RVC code and voice
+        run: |
+          git init -q rvc && cd rvc
+          git fetch -q --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI 81eed5e8f68b6bed1789f682fe78cdd324495afc
+          git checkout -q FETCH_HEAD
+          curl -fL "$MODEL_URL" -o voice.pth
+      - name: Export to ONNX
+        working-directory: rvc
+        run: |
+          cat > export.py <<'PY'
+          import numpy as np
+          import onnxruntime as ort
+          import torch
+          from infer.module import models
+
+          cpt = torch.load("voice.pth", map_location="cpu", weights_only=True)
+          version = cpt.get("version", "v1")
+          print("version:", version, "sample rate:", cpt["config"][-1])
+          assert version == "v2" and cpt.get("f0", 1) == 1, "Only v2 voices with pitch are supported"
+          cpt["config"][-3] = cpt["weight"]["emb_g.weight"].shape[0]
+          net = models.SynthesizerTrnMs768NSFsid(*cpt["config"], is_half=False)
+          del net.enc_q
+          net.load_state_dict(cpt["weight"], strict=False)
+          net.eval().float()
+          net.remove_weight_norm()
+
+          class Wrapper(torch.nn.Module):
+              def __init__(self, m):
+                  super().__init__()
+                  self.m = m
+              def forward(self, phone, phone_lengths, pitch, pitchf, ds):
+                  return self.m.infer(phone, phone_lengths, pitch, pitchf, ds)[0]
+
+          def sample(t):
+              return (torch.rand(1, t, 768), torch.tensor([t]),
+                      torch.randint(5, 255, (1, t)), torch.rand(1, t) * 300 + 100,
+                      torch.tensor([0]))
+
+          names = ["phone", "phone_lengths", "pitch", "pitchf", "ds"]
+          torch.onnx.export(
+              Wrapper(net), sample(200), "rvc_voice.onnx",
+              input_names=names, output_names=["audio"], opset_version=17,
+              dynamic_axes={"phone": {1: "t"}, "pitch": {1: "t"},
+                            "pitchf": {1: "t"}, "audio": {2: "n"}})
+
+          session = ort.InferenceSession("rvc_voice.onnx", providers=["CPUExecutionProvider"])
+          for t in (137, 850):
+              feed = {n: np.asarray(v) for n, v in zip(names, sample(t))}
+              out = session.run(None, feed)[0]
+              print("test ok:", t, "frames ->", out.shape)
+          PY
+          PYTHONPATH=. python export.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rvc-voice
+          path: rvc/rvc_voice.onnx
+          if-no-files-found: error
