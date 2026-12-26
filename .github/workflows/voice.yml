@@ -32,7 +32,33 @@ jobs:
           import numpy as np
           import onnxruntime as ort
           import torch
-          from infer.module import models
+          import torch.nn.functional as F
+          from infer.module import attentions, models
+
+          # Trace-friendly relative attention: no int() or python "if" on the length
+          def rel_embeddings(self, emb, length):
+              rel = torch.arange(2 * length - 1) - (length - 1)
+              valid = (rel.abs() <= self.window_size).to(emb.dtype)
+              index = (rel + self.window_size).clamp(0, 2 * self.window_size)
+              return emb.index_select(1, index) * valid.view(1, -1, 1)
+
+          def rel_to_abs(self, x):
+              batch, heads, length, _ = x.size()
+              x = F.pad(x, [0, 1])
+              x = x.view([batch, heads, length * 2 * length])
+              x = F.pad(x, [0, length - 1])
+              return x.view([batch, heads, length + 1, 2 * length - 1])[:, :, :length, length - 1:]
+
+          def abs_to_rel(self, x):
+              batch, heads, length, _ = x.size()
+              x = F.pad(x, [0, length - 1])
+              x = x.view([batch, heads, length * (2 * length - 1)])
+              x = F.pad(x, [length, 0])
+              return x.view([batch, heads, length, 2 * length])[:, :, :, 1:]
+
+          attentions.MultiHeadAttention._get_relative_embeddings = rel_embeddings
+          attentions.MultiHeadAttention._relative_position_to_absolute_position = rel_to_abs
+          attentions.MultiHeadAttention._absolute_position_to_relative_position = abs_to_rel
 
           cpt = torch.load("voice.pth", map_location="cpu", weights_only=True)
           version = cpt.get("version", "v1")
