@@ -1,16 +1,20 @@
 name: Build APK from zip
-
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -q -o Nabra.zip
+      - name: Unzip project
+        run: |
+          ls -la
+          for z in *.zip; do [ -f "$z" ] && unzip -q -o "$z"; done
+          G=$(find . -name gradlew -type f | head -n 1)
+          if [ -z "$G" ]; then echo "::error::gradlew not found, upload Nabra.zip"; exit 1; fi
+          echo "APP_DIR=$(dirname "$G")" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -18,12 +22,12 @@ jobs:
       - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
       - name: Build
-        working-directory: Nabra
         run: |
+          cd "$APP_DIR"
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug
-          path: Nabra/app/build/outputs/apk/debug/app-debug.apk
+          path: "**/build/outputs/apk/debug/*.apk"
           if-no-files-found: error
